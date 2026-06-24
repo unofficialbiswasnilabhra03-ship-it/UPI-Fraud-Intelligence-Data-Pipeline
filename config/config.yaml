@@ -1,0 +1,137 @@
+# =============================================================================
+# UPI Fraud Intelligence Data Pipeline — Configuration
+# =============================================================================
+# Every path, threshold, and weight the pipeline uses lives here, not hardcoded
+# inside the ETL scripts. Changing the night-transaction window, the high-amount
+# cutoff, or the risk thresholds means editing this file only — no code changes,
+# no redeploy of logic, and a single place to diff when the model changes.
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+paths:
+  raw_dir: "data/raw"
+  staging_dir: "data/staging"
+  processed_dir: "data/processed"
+  warehouse_dir: "data/warehouse"
+  logs_dir: "logs"
+
+  raw_file: "data/raw/upi_transactions.csv"
+  staging_file: "data/staging/validated_transactions.csv"
+  processed_file: "data/processed/fraud_features.csv"
+  warehouse_fact_file: "data/warehouse/fact_transactions.csv"
+
+  data_quality_report: "logs/data_quality_report.json"
+  pipeline_log: "logs/pipeline.log"
+
+# ---------------------------------------------------------------------------
+# Database connection
+# ---------------------------------------------------------------------------
+# Real credentials should come from environment variables at runtime, not this
+# file — see etl/load_postgres.py, which reads PGHOST / PGPORT / PGDATABASE /
+# PGUSER / PGPASSWORD and falls back to the values below only for local dev.
+database:
+  driver: "postgresql+psycopg2"
+  host: "${PGHOST:localhost}"
+  port: "${PGPORT:5432}"
+  name: "${PGDATABASE:upi_fraud}"
+  user: "${PGUSER:postgres}"
+  password: "${PGPASSWORD:}"
+  schema: "public"
+  fact_table: "fact_transactions"
+  if_exists: "append"   # append | replace — replace is used for full warehouse rebuilds
+
+# ---------------------------------------------------------------------------
+# Validation rules (etl/validate.py)
+# ---------------------------------------------------------------------------
+validation:
+  required_columns:
+    - step
+    - type
+    - amount
+    - nameOrig
+    - stateOrig
+    - UPIApp
+    - deviceType
+    - oldbalanceOrg
+    - newbalanceOrig
+    - nameDest
+    - oldbalanceDest
+    - newbalanceDest
+    - isFraud
+    - isFlaggedFraud
+  allowed_types:
+    - PAYMENT
+    - TRANSFER
+    - CASH_OUT
+    - CASH_IN
+    - DEBIT
+  amount_min: 0.01          # amounts <= 0 are rejected
+  amount_max: 100000000     # sanity ceiling — rows above this are flagged, not silently dropped
+  reject_nulls_in:
+    - step
+    - type
+    - amount
+    - stateOrig
+    - UPIApp
+    - deviceType
+    - isFraud
+  drop_exact_duplicates: true
+
+# ---------------------------------------------------------------------------
+# Feature engineering (etl/transform.py)
+# ---------------------------------------------------------------------------
+features:
+  hour_modulus: 24                # step % 24 -> hour of day
+  high_amount_threshold: 10000    # amount > this -> HighAmount = 1
+  night_hour_start: 0              # NightTransaction window: [start, end] inclusive
+  night_hour_end: 5
+  amount_category_bins:
+    low_max: 5000        # amount < 5000        -> "Low"
+    medium_max: 50000     # 5000 <= amount < 50000 -> "Medium"
+                          # amount >= 50000      -> "High"
+  balance_mismatch_tolerance: 1.0  # abs(actual - expected) > this -> BalanceMismatch = 1
+
+# ---------------------------------------------------------------------------
+# Risk scoring model (etl/risk_engine.py)
+# ---------------------------------------------------------------------------
+# Every weight below is backed by a measured fraud-rate lift on this dataset
+# (see docs/data_dictionary.md and the original EDA notes) — not an assumed
+# importance. high_risk_types is the set of transaction types where fraud was
+# actually observed; this is a data-driven choice, re-derive it if the source
+# data changes.
+risk_model:
+  high_risk_types:
+    - TRANSFER
+    - CASH_OUT
+
+  amount_score_bins:
+    - { max_amount: 5000,      score: 5 }
+    - { max_amount: 50000,     score: 10 }
+    - { max_amount: 200000,    score: 15 }
+    - { max_amount: null,      score: 20 }   # null = no upper bound
+
+  type_score:
+    high_risk: 20
+    other: 0
+
+  night_score:
+    flagged: 50    # dominant weight — strongest observed signal (11.3x lift)
+    not_flagged: 0
+
+  dest_emptied_score:
+    flagged: 10
+    not_flagged: 0
+
+  category_thresholds:
+    high_risk_min: 65       # score >= 65  -> "High Risk"
+    medium_risk_min: 35     # 35 <= score < 65 -> "Medium Risk"
+                             # score < 35  -> "Low Risk"
+
+# ---------------------------------------------------------------------------
+# Pipeline run behavior (etl/etl_pipeline.py)
+# ---------------------------------------------------------------------------
+pipeline:
+  fail_on_validation_error_rate_above: 0.05   # abort load if >5% of rows are rejected
+  chunk_size: 200000                           # rows per batch when loading to Postgres
+  log_level: "INFO"

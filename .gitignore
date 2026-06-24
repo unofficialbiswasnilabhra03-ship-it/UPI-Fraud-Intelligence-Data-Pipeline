@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.env
+*.egg-info/
+
+# Generated at runtime — kept small/sample in this repo, but re-generated fresh on every pipeline run
+logs/*.log
+logs/data_quality_report.json
